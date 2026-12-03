@@ -35,9 +35,13 @@
         <input id="delay" type="range" min="0" max="200" step="5" value="0">
         <output id="delay-value">0 ms/行</output>
       </label>
+      <label>补查读盘放慢
+        <input id="catch-up-delay" type="range" min="0" max="2000" step="50" value="0">
+        <output id="catch-up-delay-value">0 ms/行</output>
+      </label>
       <button id="reset" class="secondary" type="button">重置演示</button>
     </div>
-    <p class="hint">把扫描放慢后发起第二笔查询，可观察“补齐已扫部分 + 余下共用一次读取”。</p>
+    <p class="hint">把扫描放慢后发起第二笔查询，可观察“补齐已扫部分 + 余下共用一次读取”。单独调大“补查读盘放慢”可模拟补查读盘很慢：原扫描仍会继续推进，且在补查读取返回前即可撤销该查询。</p>
   </section>
 
   <section class="panel">

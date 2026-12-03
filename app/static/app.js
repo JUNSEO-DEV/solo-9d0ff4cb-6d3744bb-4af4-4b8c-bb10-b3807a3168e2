@@ -5,12 +5,15 @@ const runsEl = $("#runs");
 const archiveStatsEl = $("#archive-stats");
 const delayInput = $("#delay");
 const delayValue = $("#delay-value");
+const catchUpDelayInput = $("#catch-up-delay");
+const catchUpDelayValue = $("#catch-up-delay-value");
 const template = $("#run-template");
 
 const runNodes = new Map(); // run_id -> {el, ...refs}
 let lastRuns = [];
 let refreshTimer = null;
 let delayTimer = null;
+let catchUpDelayTimer = null;
 
 function fmtInt(n) {
   return Number(n || 0).toLocaleString("zh-CN");
@@ -276,6 +279,22 @@ delayInput.addEventListener("input", () => {
   }, 150);
 });
 
+catchUpDelayInput.addEventListener("input", () => {
+  catchUpDelayValue.textContent = `${catchUpDelayInput.value} ms/行`;
+  if (catchUpDelayTimer) clearTimeout(catchUpDelayTimer);
+  catchUpDelayTimer = setTimeout(async () => {
+    try {
+      await api("/api/catch-up-delay", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ delay_ms: Number(catchUpDelayInput.value) }),
+      });
+    } catch (err) {
+      console.error(err);
+    }
+  }, 150);
+});
+
 $("#reset").addEventListener("click", async () => {
   if (!confirm("重置演示会清空当前所有查询并从头扫描归档，确定？")) return;
   try {
@@ -295,6 +314,10 @@ $("#reset").addEventListener("click", async () => {
     if (typeof snap.delay_ms === "number") {
       delayInput.value = Math.round(snap.delay_ms);
       delayValue.textContent = `${Math.round(snap.delay_ms)} ms/行`;
+    }
+    if (typeof snap.catch_up_delay_ms === "number") {
+      catchUpDelayInput.value = Math.round(snap.catch_up_delay_ms);
+      catchUpDelayValue.textContent = `${Math.round(snap.catch_up_delay_ms)} ms/行`;
     }
     if (anyRunning()) scheduleRefresh(500);
   } catch (err) {

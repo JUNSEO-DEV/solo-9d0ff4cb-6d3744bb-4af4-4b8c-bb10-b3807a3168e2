@@ -6,7 +6,10 @@ sample scan is already running catches up on the records already scanned and
 then shares the remaining physical reads with the first query.
 
 Cancelling one query only removes that subscription; the reader and every
-other query keep running.
+other query keep running.  Once cancellation takes effect the query's count,
+matched-row count and earliest-20 detail are frozen at the values they had at
+that moment: the query thread and the cancelling thread synchronise on the
+run's own lock, so no record can be fed after the cancel is visible.
 """
 
 from __future__ import annotations
@@ -58,6 +61,9 @@ class QueryRun:
         self.query = query
         self.sub = sub
         self.added_at = added_at
+        # Guards the result fields and the done/cancelled flags so that a
+        # cancel freezes the visible results exactly where they were.
+        self.lock = threading.RLock()
         self.count = 0
         self.earliest: List[dict] = []
         self.rows_seen = 0
@@ -66,43 +72,63 @@ class QueryRun:
         self.error: Optional[str] = None
         self.finished_at: Optional[float] = None
 
-    def feed(self, record: Record) -> None:
+    def feed(self, record: Record) -> bool:
+        """Apply one record.  Returns False once the run is finished.
+
+        The lock makes the check-and-feed atomic with ``cancel``: either the
+        cancel happens first (feed is skipped) or this record is fully counted
+        first, never a partial update visible after cancellation.
+        """
         row = _parse_row(record.text)
         if row is None or row[1] != self.query.vehicle:
-            return
+            return not (self.cancelled or self.done)
         try:
             pressure = float(row[2])
         except ValueError:
-            return
-        self.rows_seen += 1
-        if not self.query.out_of_bounds(pressure):
-            return
-        self.count += 1
-        if len(self.earliest) < EARLIEST_LIMIT:
-            self.earliest.append(
-                {
-                    "line": self.rows_seen,
-                    "timestamp": row[0],
-                    "vehicle": row[1],
-                    "pressure_kpa": pressure,
-                    "note": row[3] if len(row) > 3 else "",
-                }
-            )
+            return not (self.cancelled or self.done)
+        with self.lock:
+            if self.cancelled or self.done:
+                return False
+            self.rows_seen += 1
+            if not self.query.out_of_bounds(pressure):
+                return True
+            self.count += 1
+            if len(self.earliest) < EARLIEST_LIMIT:
+                self.earliest.append(
+                    {
+                        "line": self.rows_seen,
+                        "timestamp": row[0],
+                        "vehicle": row[1],
+                        "pressure_kpa": pressure,
+                        "note": row[3] if len(row) > 3 else "",
+                    }
+                )
+            return True
+
+    def mark_done(self) -> None:
+        with self.lock:
+            if not self.cancelled:
+                self.done = True
+
+    def mark_cancelled(self) -> None:
+        with self.lock:
+            self.cancelled = True
 
     def to_dict(self) -> dict:
-        return {
-            "run_id": self.run_id,
-            "query": self.query.describe(),
-            "count": self.count,
-            "earliest": list(self.earliest),
-            "rows_seen": self.rows_seen,
-            "done": self.done,
-            "cancelled": self.cancelled,
-            "error": self.error,
-            "added_at": self.added_at,
-            "finished_at": self.finished_at,
-            "scan": self.sub.stats(),
-        }
+        with self.lock:
+            return {
+                "run_id": self.run_id,
+                "query": self.query.describe(),
+                "count": self.count,
+                "earliest": list(self.earliest),
+                "rows_seen": self.rows_seen,
+                "done": self.done,
+                "cancelled": self.cancelled,
+                "error": self.error,
+                "added_at": self.added_at,
+                "finished_at": self.finished_at,
+                "scan": self.sub.stats(),
+            }
 
 
 class QueryManager:
@@ -133,16 +159,22 @@ class QueryManager:
     def _run_query(self, run: QueryRun) -> None:
         try:
             for record in run.sub:
-                if run.cancelled:
+                # feed() re-checks the flags under the run lock, so a cancel
+                # arriving between iterations cannot leave a half-counted row.
+                if not run.feed(record):
                     break
-                run.feed(record)
             else:
-                if not run.cancelled:
-                    run.done = True
+                run.mark_done()
         except Exception as exc:  # pragma: no cover - defensive
-            run.error = f"{type(exc).__name__}: {exc}"
+            with run.lock:
+                run.error = f"{type(exc).__name__}: {exc}"
         finally:
-            run.finished_at = time.time()
+            with run.lock:
+                run.finished_at = time.time()
+            # Subscription.close() is idempotent: it also runs from cancel(),
+            # and always returns the catch-up file handle.  If a catch-up read
+            # is still in flight it is awaited there and the handle is closed
+            # as soon as that read returns.
             run.sub.close()
 
     # -- cancelling ------------------------------------------------------
@@ -153,9 +185,11 @@ class QueryManager:
                 return None
             if run.done or run.cancelled:
                 return run
-            run.cancelled = True
+            run.mark_cancelled()
         # Only this query's subscription is closed; the shared reader and
-        # every other query keep going.
+        # every other query keep going.  Closing unblocks the query thread
+        # whether it is waiting on the broadcast queue or finishing a
+        # catch-up read, and releases its own file handle.
         run.sub.close()
         return run
 

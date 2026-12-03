@@ -18,6 +18,7 @@ def create_app(config: Optional[dict] = None) -> Flask:
     app.config.update(
         ARCHIVE_PATH=os.environ.get("ARCHIVE_PATH", DEFAULT_ARCHIVE),
         SLOW_DELAY_MS=float(os.environ.get("SLOW_DELAY_MS", "0")),
+        CATCH_UP_DELAY_MS=float(os.environ.get("CATCH_UP_DELAY_MS", "0")),
         QUEUE_LIMIT=int(os.environ.get("QUEUE_LIMIT", "4096")),
         JSON_AS_ASCII=False,
     )
@@ -29,6 +30,7 @@ def create_app(config: Optional[dict] = None) -> Flask:
         app.config["ARCHIVE_PATH"],
         queue_limit=app.config["QUEUE_LIMIT"],
         delay_ms=app.config["SLOW_DELAY_MS"],
+        catch_up_delay_ms=app.config["CATCH_UP_DELAY_MS"],
     )
     app.extensions["demo"] = demo
 
@@ -85,6 +87,18 @@ def create_app(config: Optional[dict] = None) -> Flask:
             return _error("扫描间隔不能为负数")
         applied = demo.set_delay_ms(delay_ms)
         return jsonify({"ok": True, "delay_ms": applied})
+
+    @app.post("/api/catch-up-delay")
+    def set_catch_up_delay():
+        payload = request.get_json(silent=True) or request.form
+        try:
+            delay_ms = float(payload.get("delay_ms", 0))
+        except (TypeError, ValueError):
+            return _error("补查间隔必须是数字（毫秒）")
+        if delay_ms < 0:
+            return _error("补查间隔不能为负数")
+        applied = demo.set_catch_up_delay_ms(delay_ms)
+        return jsonify({"ok": True, "catch_up_delay_ms": applied})
 
     @app.post("/api/reset")
     def reset():

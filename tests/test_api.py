@@ -171,3 +171,69 @@ def test_reset_clears_everything(client):
     state = test_client.get("/api/state").get_json()
     assert state["archive"]["physical_rows"] == 0
     assert state["archive"]["replay_rows"] == 0
+
+
+def test_catch_up_delay_endpoint_and_validation(client):
+    test_client, _ = client
+    bad = test_client.post(
+        "/api/catch-up-delay", json={"delay_ms": "nope"}
+    )
+    assert bad.status_code == 400
+    negative = test_client.post(
+        "/api/catch-up-delay", json={"delay_ms": -5}
+    )
+    assert negative.status_code == 400
+
+    ok = test_client.post("/api/catch-up-delay", json={"delay_ms": 150})
+    assert ok.status_code == 200
+    assert ok.get_json()["catch_up_delay_ms"] == 150.0
+
+    state = test_client.get("/api/state").get_json()
+    assert state["catch_up_delay_ms"] == 150.0
+    # The independent catch-up slowdown must not touch the scan delay.
+    assert state["delay_ms"] == 2.0
+    assert state["archive"]["catch_up_delay_seconds"] == 0.15
+
+    # Reset keeps the configured slowdowns but restarts the scan at row zero.
+    test_client.post("/api/delay", json={"delay_ms": 12})
+    test_client.post("/api/catch-up-delay", json={"delay_ms": 80})
+    reset = test_client.post("/api/reset").get_json()
+    assert reset["delay_ms"] == 12.0
+    assert reset["catch_up_delay_ms"] == 80.0
+    assert reset["archive"]["physical_rows"] == 0
+
+
+def test_cancel_during_slow_catch_up_keeps_frozen_results(client):
+    test_client, rows = client
+    # Only slow the catch-up reads; the shared scan stays quick.
+    test_client.post("/api/catch-up-delay", json={"delay_ms": 120})
+    first = start(test_client, "A-1", 500, 700)
+    time.sleep(0.15)
+    late = start(test_client, "B-2", 500, 700)
+    # The late query is now replaying its prefix with slow catch-up reads.
+    time.sleep(0.2)
+    cancel = test_client.post(
+        f"/api/queries/{late['run_id']}/cancel"
+    ).get_json()
+    assert cancel["cancelled"] is True
+    frozen_count = cancel["count"]
+    frozen_earliest = cancel["earliest"]
+
+    time.sleep(0.4)
+    state = test_client.get("/api/state").get_json()
+    run = next(r for r in state["runs"] if r["run_id"] == late["run_id"])
+    assert run["cancelled"] is True
+    assert run["count"] == frozen_count
+    assert run["earliest"] == frozen_earliest
+
+    # The first query is unaffected and still completes with exact results.
+    snapshot = wait_for(
+        lambda s: all(r["done"] or r["cancelled"] for r in s["runs"]),
+        test_client,
+        timeout=40,
+    )
+    runs = {r["run_id"]: r for r in snapshot["runs"]}
+    assert runs[first["run_id"]]["done"] is True
+    assert runs[first["run_id"]]["count"] == len(
+        naive_query(rows, "A-1", 500, 700)
+    )

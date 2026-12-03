@@ -13,8 +13,12 @@ row at its own (optionally slowed) pace.  Each query holds a ``Subscription``:
   one record at a time.  It then consumes the broadcast queue, so every record
   still ahead of the reader is physically read only once and shared with the
   first query.
+* Catch-up reads are physical disk I/O on the subscription's own handle and
+  happen **outside** the reader's shared lock.  A slow catch-up read therefore
+  neither stalls the shared scan nor blocks cancellation of the query.
 * Cancelling a query removes only its subscription and closes only its own
-  file handle.  The reader and the other subscriptions continue unaffected.
+  file handle (waiting for an in-flight catch-up read to return first).  The
+  reader and the other subscriptions continue unaffected.
 * The archive is never written to.
 """
 
@@ -55,40 +59,79 @@ class Subscription:
         self._cond = archive.cond
         self._closed = False
         self._replay_fp = open(archive.path, "rb", buffering=0)
+        # Guards the one physical catch-up read that may be in flight and the
+        # lifetime of _replay_fp.  Lock order is always cond (shared) ->
+        # _read_done, and we never wait on one while holding the other.
+        self._reading = False
+        self._read_done = threading.Condition(threading.RLock())
         self.catch_up_rows = 0
         self.shared_rows = 0
         self.rebases = 0
 
     # -- lifecycle -------------------------------------------------------
     def close(self) -> None:
+        """Close the subscription and its own catch-up file handle.
+
+        Idempotent and safe to call from the query thread when the stream
+        ends normally or from ``cancel()`` while a read is in flight.  If a
+        catch-up read is currently running, wait for it to return and then
+        close the handle; the in-flight result is discarded.  The shared
+        reader lock is never held during physical I/O, so cancellation
+        returns promptly even while the disk read is slow.
+        """
         with self._cond:
             if self._closed:
-                return
-            self._closed = True
-            self._queue.clear()
-            self.archive._unsubscribe_locked(self)
-            self._cond.notify_all()
-        try:
-            self._replay_fp.close()
-        except OSError:
-            pass
+                # Reader shutdown (or a concurrent close) already marked this
+                # subscription closed; the handle still has to be released
+                # exactly once below.
+                pass
+            else:
+                self._closed = True
+                self._queue.clear()
+                self.archive._unsubscribe_locked(self)
+                self._cond.notify_all()
+        # Separate critical section: wait for an in-flight read without
+        # holding the shared lock, so the reader thread never blocks here.
+        # Runs even when _closed was pre-set by ArchiveReader.close(); the
+        # _replay_fp -> None swap makes the release idempotent.
+        with self._read_done:
+            while self._reading:
+                self._read_done.wait()
+            fp = self._replay_fp
+            self._replay_fp = None
+        if fp is not None:
+            try:
+                fp.close()
+            except OSError:
+                pass
 
     def __iter__(self) -> Iterator[Record]:
         return self
 
     def __next__(self) -> Record:
+        # Phase 1: replay the prefix the shared reader already consumed.
+        # The physical read runs without the shared lock so a slow disk only
+        # blocks this one subscription; the reader thread and every other
+        # subscription keep making progress.
+        if self.position < self.attach_offset and not self._closed:
+            record = self._catch_up_read()
+            if record is not None:
+                with self._cond:
+                    if self._closed:
+                        raise StopIteration
+                    if record.offset >= self.attach_offset:
+                        # The row now belongs to the broadcast phase (a rebase
+                        # moved the target while the read was in flight); it
+                        # will arrive through the queue instead.
+                        self.position = self.attach_offset
+                    else:
+                        self.position = record.end
+                        self.catch_up_rows += 1
+                        self.archive.replay_rows += 1
+                        return record
         with self._cond:
             if self._closed:
                 raise StopIteration
-            # Phase 1: replay the prefix the shared reader already consumed.
-            if self.position < self.attach_offset:
-                record = self.archive._read_row_at(self._replay_fp, self.position)
-                if record is None or record.offset >= self.attach_offset:
-                    self.position = self.attach_offset
-                else:
-                    self.position = record.end
-                    self.catch_up_rows += 1
-                    return record
             # Phase 2: consume the broadcast queue.
             while not self._closed:
                 if self._queue:
@@ -104,6 +147,47 @@ class Subscription:
                     return record
                 self._cond.wait()
             raise StopIteration
+
+    def _catch_up_read(self) -> Optional[Record]:
+        """Read one catch-up row from this subscription's own handle.
+
+        All physical I/O happens here, outside the shared reader lock.
+        Returns ``None`` at the end of the file or after cancellation while
+        the read was in flight.  ``close()`` waits on ``_read_done`` until
+        the in-flight read finishes, so the handle is never closed underneath
+        a read.
+        """
+        with self._read_done:
+            if self._closed or self._replay_fp is None:
+                return None
+            fp = self._replay_fp
+            pos = self.position
+            size = self.archive.size
+            if pos >= size:
+                return None
+            delay = self.archive.catch_up_delay
+            self._reading = True
+            try:
+                if delay:
+                    # Optional, independent slowdown of catch-up disk reads so
+                    # the behaviour can be observed from the web UI.  Only the
+                    # per-subscription replay lock is held; the shared reader
+                    # lock is free, so the scan and every other subscription
+                    # keep running while this read is delayed.
+                    threading.Event().wait(delay)
+                fp.seek(pos)
+                chunk = fp.readline()
+            finally:
+                self._reading = False
+                # Wake a close() that is waiting for this read to return.
+                self._read_done.notify_all()
+            if self._closed:
+                return None
+        if not chunk:
+            return None
+        return Record(
+            chunk.decode("utf-8").rstrip("\r\n"), pos, pos + len(chunk)
+        )
 
     # -- called by the reader with the lock held -------------------------
     def _offer(self, record: Record) -> None:
@@ -151,10 +235,17 @@ class Subscription:
 class ArchiveReader:
     """Single forward reader of the CSV archive, broadcasting to queries."""
 
-    def __init__(self, path: str, queue_limit: int = 4096, delay: float = 0.0):
+    def __init__(
+        self,
+        path: str,
+        queue_limit: int = 4096,
+        delay: float = 0.0,
+        catch_up_delay: float = 0.0,
+    ):
         self.path = os.path.abspath(path)
         self.queue_limit = max(1, int(queue_limit))
         self._delay = min(5.0, max(0.0, float(delay)))
+        self._catch_up_delay = min(30.0, max(0.0, float(catch_up_delay)))
         self.lock = threading.RLock()
         self.cond = threading.Condition(self.lock)
         self._data_start = 0
@@ -197,18 +288,26 @@ class ArchiveReader:
         with self.lock:
             self._running = False
             self.cond.notify_all()
-            for sub in list(self._subs):
+            subs = list(self._subs)
+            for sub in subs:
                 sub._closed = True
                 sub._queue.clear()
             self._subs.clear()
             thread = self._thread
             self._thread = None
+            reader_fp = self._fp
+            self._fp = None
         if thread is not None and thread.is_alive():
             thread.join(timeout=2.0)
-        with self.lock:
-            if self._fp is not None:
-                self._fp.close()
-                self._fp = None
+        if reader_fp is not None:
+            try:
+                reader_fp.close()
+            except OSError:
+                pass
+        # Each subscription owns its own catch-up handle; close those outside
+        # the shared lock (a slow in-flight read only delays its own close).
+        for sub in subs:
+            sub.close()
 
     def start(self) -> None:
         with self.lock:
@@ -233,6 +332,22 @@ class ArchiveReader:
             self._delay = min(5.0, max(0.0, float(seconds)))
             self.cond.notify_all()
             return self._delay
+
+    @property
+    def catch_up_delay(self) -> float:
+        with self.lock:
+            return self._catch_up_delay
+
+    def set_catch_up_delay(self, seconds: float) -> float:
+        """Slow down (only) the catch-up replay reads, in seconds per row."""
+        with self.lock:
+            self._catch_up_delay = min(30.0, max(0.0, float(seconds)))
+            return self._catch_up_delay
+
+    @property
+    def size(self) -> int:
+        with self.lock:
+            return self._size
 
     @property
     def position(self) -> int:
@@ -322,19 +437,6 @@ class ArchiveReader:
         self.physical_rows += 1
         return record
 
-    def _read_row_at(self, fp, pos: int) -> Optional[Record]:
-        with self.lock:
-            if pos >= self._size:
-                return None
-            fp.seek(pos)
-            chunk = fp.readline()
-            if not chunk:
-                return None
-            self.replay_rows += 1
-            return Record(
-                chunk.decode("utf-8").rstrip("\r\n"), pos, pos + len(chunk)
-            )
-
     # -- introspection ---------------------------------------------------
     def stats(self) -> dict:
         with self.lock:
@@ -355,5 +457,6 @@ class ArchiveReader:
                 ),
                 "subscriptions": len([s for s in self._subs if not s._closed]),
                 "delay_seconds": self._delay,
+                "catch_up_delay_seconds": self._catch_up_delay,
                 "open": self._fp is not None,
             }

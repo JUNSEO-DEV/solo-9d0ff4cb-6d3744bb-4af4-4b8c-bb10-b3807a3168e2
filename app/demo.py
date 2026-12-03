@@ -17,12 +17,21 @@ class Demo:
     archive.
     """
 
-    def __init__(self, data_path: str, queue_limit: int = 4096, delay_ms: float = 0.0):
+    def __init__(
+        self,
+        data_path: str,
+        queue_limit: int = 4096,
+        delay_ms: float = 0.0,
+        catch_up_delay_ms: float = 0.0,
+    ):
         self.data_path = data_path
         self.queue_limit = queue_limit
         self._lock = threading.RLock()
         self._reader = ArchiveReader(
-            data_path, queue_limit=queue_limit, delay=max(0.0, delay_ms) / 1000.0
+            data_path,
+            queue_limit=queue_limit,
+            delay=max(0.0, delay_ms) / 1000.0,
+            catch_up_delay=max(0.0, catch_up_delay_ms) / 1000.0,
         )
         self._manager = QueryManager(self._reader)
         self._reader.start()
@@ -49,11 +58,21 @@ class Demo:
     def delay_ms(self) -> float:
         return self._reader.delay * 1000.0
 
+    def set_catch_up_delay_ms(self, delay_ms: float) -> float:
+        """Slow down only the catch-up (replay) reads, in ms per row."""
+        with self._lock:
+            return self._reader.set_catch_up_delay(max(0.0, delay_ms) / 1000.0) * 1000.0
+
+    @property
+    def catch_up_delay_ms(self) -> float:
+        return self._reader.catch_up_delay * 1000.0
+
     # -- introspection ---------------------------------------------------
     def snapshot(self) -> dict:
         with self._lock:
             snap = self._manager.snapshot()
             snap["delay_ms"] = self._reader.delay * 1000.0
+            snap["catch_up_delay_ms"] = self._reader.catch_up_delay * 1000.0
             return snap
 
     # -- reset -----------------------------------------------------------
@@ -61,13 +80,17 @@ class Demo:
         with self._lock:
             old_reader = self._reader
             delay = old_reader.delay
+            catch_up_delay = old_reader.catch_up_delay
             self._reader = ArchiveReader(
-                self.data_path, queue_limit=self.queue_limit, delay=delay
+                self.data_path,
+                queue_limit=self.queue_limit,
+                delay=delay,
+                catch_up_delay=catch_up_delay,
             )
             self._manager = QueryManager(self._reader)
             self._reader.start()
         # Close the old reader outside the demo lock; it stops its thread and
-        # clears its subscriptions.
+        # closes every subscription (including their catch-up file handles).
         old_reader.close()
 
     def close(self) -> None:
